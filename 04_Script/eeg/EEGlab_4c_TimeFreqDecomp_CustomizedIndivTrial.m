@@ -18,6 +18,14 @@ addpath(loc.function);
 % Load parameters
 [anPar, display_channel_labels, ica_channel_labels] = PN_EEG_Preprocessing_parameter;
 
+% Rejection: exceeding 120uV relative to baseline
+ampRej.baseline = [-0.150 0]; % see pre-registration; baseline correction
+ampRej.pre = 1; %1s before 232
+ampRej.post = 1;
+ampRej.limit = 120;
+ampRej.apply = true;
+
+
 % Find dataset files
 searchPattern = fullfile(loc.savePath , 'P*_preproc_ica_icrejct_proc.set');
 fileList = dir(searchPattern);
@@ -41,7 +49,7 @@ for sub = 1:length(fileList)
     cfg = [];
     cfg.dataset = dataset_path;
     cfg.trialfun = 'trialfun_movementTask';
-    cfg.trialdef.pre = 1;
+    cfg.trialdef.pre = 1.41;
     cfg.trialdef.post = 1.41;
     cfg = ft_definetrial(cfg);
 
@@ -80,19 +88,26 @@ for sub = 1:length(fileList)
     betaPower.postMov  = NaN(nTotalTrials, nChans);
     MovDur = NaN(nTotalTrials, 1);
     HalfDur = NaN(nTotalTrials, 1);
+    MaxAbsBL = NaN(nTotalTrials, 1);
+    AmpReject = false(nTotalTrials, 1);
 
     t = freq.time;  % shared time axis across trials
 
     fprintf('Time axis range: %.2f to %.2f seconds\n', min(t), max(t));
-
+    
     for iValid = 1:length(validTrialIndices)
         trialIdx = validTrialIndices(iValid); % original trial index
         pow = squeeze(freq.powspctrm(iValid, :, :, :)); % valid trial data
     
-        trialStartSample = data.sampleinfo(iValid, 1);
-        onset   = (freq.trialinfo(iValid, 1) - trialStartSample) / data.fsample;
-        halfway = (freq.trialinfo(iValid, 2) - trialStartSample) / data.fsample;
-        offset  = (freq.trialinfo(iValid, 3) - trialStartSample) / data.fsample;
+        % trialStartSample = data.sampleinfo(iValid, 1);
+        % onset   = (freq.trialinfo(iValid, 1) - trialStartSample) / data.fsample;
+        % halfway = (freq.trialinfo(iValid, 2) - trialStartSample) / data.fsample;
+        % offset  = (freq.trialinfo(iValid, 3) - trialStartSample) / data.fsample;
+
+        onsetSample = freq.trialinfo(iValid, 1);
+        onset   = 0;
+        halfway = (freq.trialinfo(iValid, 2) - onsetSample) / data.fsample;
+        offset  = (freq.trialinfo(iValid, 3) - onsetSample) / data.fsample;
     
         win.preMov   = [onset - 1, onset];
         win.earlyMov = [onset, halfway];
@@ -115,17 +130,21 @@ for sub = 1:length(fileList)
             end
         end
     
+        % Amplitude check on the cleaned signal of this trial
+        x = double(data.trial{iValid}); % C3 C4 x samples (uV)
+        tt = data.time{iValid}; % 0 = 232
+        bl = tt >= ampRej.baseline(1) & tt < ampRej.baseline(2);
+        ep = tt >= -ampRej.pre & tt < offset + ampRej.post; %
+        xbl = x - mean(x(: , bl), 2); % baseline correction here 
+        MaxAbsBL(trialIdx) = max(max(abs(xbl(:,ep))));
+        AmpReject(trialIdx) = MaxAbsBL(trialIdx)> ampRej.limit;
+
+
         MovDur(trialIdx) = offset - onset; HalfDur(trialIdx) = offset - halfway;
     end
 
-    %% Classification of Exclusions
-    % Valid = Valid Trial (Data present)
-    % Timing_Reject = Timing/Boundary Exclusion (from 7s/8s trialfun check)
-    % Baseline_Reject = Baseline/Preproc Exclusion from script 3 (missing from .set file, likely 120uV rejection)
-    
-    %% Classification of Exclusions (Character-based)
-    % Initialize all as 'Baseline_Reject' (Default)
-    %% [Existing Classification Logic Here]
+   
+    %% Classification of Exclusions 
     ExclCode = repmat({'Baseline_Reject'}, nTotalTrials, 1); 
     for i = 1:nTotalTrials
         if full_trl(i, end) == 0
@@ -137,6 +156,13 @@ for sub = 1:length(fileList)
         if ~isnan(MovDur(trialIdx))
             ExclCode{trialIdx} = 'Valid'; 
         end
+    end
+    ExclCode(AmpReject) = {'Amp_Reject'};
+    if ampRej.apply
+        for w = fieldnames(betaPower)'
+            betaPower.(w{1})(AmpReject, :) = NaN;
+        end
+    
     end
 
     %% Save results
@@ -151,7 +177,7 @@ for sub = 1:length(fileList)
 
     % 2. Build the numeric portion of the table
     numericData = [MovDur, HalfDur, betaPower.preMov, betaPower.earlyMov, ...
-                   betaPower.fullMov, betaPower.lateMov, betaPower.postMov];
+                   betaPower.fullMov, betaPower.lateMov, betaPower.postMov, MaxAbsBL];
     results = array2table(numericData);
     
     % 3. Insert the character column at the correct position
@@ -159,11 +185,12 @@ for sub = 1:length(fileList)
     
     % 4. Name the columns (reordering so ExclCode is the 3rd column)
     results = results(:, [1, 2, end, 3:end-1]); 
-    results.Properties.VariableNames = ['MovDur', 'HalfDur', 'ExclCode', betaLabels];
+    results.Properties.VariableNames = ['MovDur', 'HalfDur', 'ExclCode', betaLabels, 'MaxAbsBL_uV'];
 
     % 5. Write to file
     filename = [subject_condition '_results.xlsx'];
-    writetable(results, fullfile(loc.saveXLSX, "Revise_5Phase_Strict7s", filename));
+    writetable(results, fullfile(loc.saveXLSX, "Revise_5Phase_Correction_261130", filename));
+    % writetable(results, fullfile("C:", "xlsx", "Revise_5Phase_Correction_261130", filename));
     fprintf('Saved %s\n', filename);
 
 end
